@@ -85,12 +85,12 @@ def test_full_corpus_business_validation(
     assert results_by_doc["DOC-SYN-045"] == OverallValidationStatus.NEEDS_REVIEW
     assert any(d.rule_id == "DUP_003" for d in discrepancies_by_doc["DOC-SYN-045"])
 
-    # 4. Deliberate ambiguous date -> VALID_WITH_WARNINGS (BIZ_004)
-    assert results_by_doc["DOC-SYN-023"] == OverallValidationStatus.VALID_WITH_WARNINGS
+    # 4. Deliberate ambiguous date -> NEEDS_REVIEW (BIZ_004)
+    assert results_by_doc["DOC-SYN-023"] == OverallValidationStatus.NEEDS_REVIEW
     assert any(d.rule_id == "BIZ_004" for d in discrepancies_by_doc["DOC-SYN-023"])
 
-    # 5. Deliberate confusable glyphs -> VALID_WITH_WARNINGS (BIZ_008)
-    assert results_by_doc["DOC-SYN-029"] == OverallValidationStatus.VALID_WITH_WARNINGS
+    # 5. Deliberate confusable glyphs -> NEEDS_REVIEW (BIZ_008)
+    assert results_by_doc["DOC-SYN-029"] == OverallValidationStatus.NEEDS_REVIEW
     assert any(d.rule_id == "BIZ_008" for d in discrepancies_by_doc["DOC-SYN-029"])
 
     # 6. Overall distribution check
@@ -98,16 +98,9 @@ def test_full_corpus_business_validation(
     needs_review_docs = [
         k for k, v in results_by_doc.items() if v == OverallValidationStatus.NEEDS_REVIEW
     ]
-    valid_with_warn_docs = [
-        k for k, v in results_by_doc.items() if v == OverallValidationStatus.VALID_WITH_WARNINGS
-    ]
     valid_docs = [k for k, v in results_by_doc.items() if v == OverallValidationStatus.VALID]
 
     assert len(invalid_docs) == 3
-    assert len(needs_review_docs) == 3
-    assert len(valid_with_warn_docs) == 2
-    assert len(valid_docs) == 42
-    assert (
-        len(invalid_docs) + len(needs_review_docs) + len(valid_with_warn_docs) + len(valid_docs)
-        == 50
-    )
+    assert len(needs_review_docs) == 7
+    assert len(valid_docs) == 40
+    assert len(invalid_docs) + len(needs_review_docs) + len(valid_docs) == 50

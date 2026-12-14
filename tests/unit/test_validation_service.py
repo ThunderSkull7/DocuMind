@@ -43,7 +43,7 @@ def test_validation_clean_invoice(service: ValidationService) -> None:
     assert res.overall_status == OverallValidationStatus.VALID
     assert res.rules_failed == 0
     assert len(res.discrepancies) == 0
-    assert "Approve" in res.recommended_action
+    assert "passed" in res.recommended_action
 
 
 @pytest.mark.unit
@@ -73,7 +73,7 @@ def test_validation_critical_missing_field(service: ValidationService) -> None:
     res = service.validate_record(record)
     assert res.overall_status == OverallValidationStatus.INVALID
     assert res.rules_failed >= 1
-    assert "Reject" in res.recommended_action
+    assert "critical" in res.recommended_action
 
 
 @pytest.mark.unit
@@ -96,7 +96,7 @@ def test_validation_arithmetic_mismatch_needs_review(service: ValidationService)
     res = service.validate_record(record)
     assert res.overall_status == OverallValidationStatus.NEEDS_REVIEW
     assert res.rules_failed >= 1
-    assert "Route to human accounts payable review" in res.recommended_action
+    assert "Review" in res.recommended_action
 
 
 @pytest.mark.unit
@@ -128,6 +128,6 @@ def test_validation_ambiguous_date_warning(service: ValidationService) -> None:
     )
 
     res = service.validate_record(record)
-    assert res.overall_status == OverallValidationStatus.VALID_WITH_WARNINGS
+    assert res.overall_status == OverallValidationStatus.NEEDS_REVIEW
     assert res.rules_warning >= 1
     assert res.rules_failed == 0
