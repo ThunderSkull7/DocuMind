@@ -875,14 +875,10 @@ def run_business_validation_evaluation() -> dict:
         status = val_res.overall_status
         if status == OverallValidationStatus.VALID:
             bucket["valid"] += 1
-        elif status == OverallValidationStatus.VALID_WITH_WARNINGS:
-            bucket["valid_with_warnings"] += 1
         elif status == OverallValidationStatus.NEEDS_REVIEW:
             bucket["needs_review"] += 1
         elif status == OverallValidationStatus.INVALID:
             bucket["invalid"] += 1
-        elif status == OverallValidationStatus.INDETERMINATE:
-            bucket["indeterminate"] += 1
 
         doc_entry = {
             "document_id": doc_id,

@@ -51,10 +51,8 @@ class OverallValidationStatus(str, Enum):
     """Document-level aggregated validation status."""
 
     VALID = "VALID"
-    VALID_WITH_WARNINGS = "VALID_WITH_WARNINGS"
     NEEDS_REVIEW = "NEEDS_REVIEW"
     INVALID = "INVALID"
-    INDETERMINATE = "INDETERMINATE"
 
 
 class Discrepancy(BaseModel):
