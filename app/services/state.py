@@ -1,296 +1,183 @@
-"""Application state management and persistence adapter for DocuMind Streamlit UI.
-
-Provides stable singleton services, shared repository models across page navigation,
-session state synchronization, and optional JSON state persistence.
-"""
+"""Simplified local application state and JSON persistence for DocuMind."""
 
 import json
-import logging
-import os
-import threading
-import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from documind.config import get_settings
+import streamlit as st
+
+from documind.config import Settings, get_settings
 from documind.extraction.field_extractor import StructuredInvoiceExtractor
+from documind.extraction.models import ExtractionResult
 from documind.extraction.service import ExtractionService
 from documind.ingestion.models import IngestionMetadata, IngestionResult
 from documind.ingestion.service import IngestionService
-from documind.review.audit import AuditEvent, AuditTrail
+from documind.logging import get_logger
 from documind.review.models import ReviewRecord
 from documind.review.service import ReviewService
 from documind.schemas.invoice import InvoiceExtractionRecord
 from documind.validation.models import ValidationResult
 from documind.validation.service import ValidationService
 
-logger = logging.getLogger(__name__)
-
-_GLOBAL_APP_STATE = None
-_STATE_LOCK = threading.Lock()
+logger = get_logger("app.state")
 
 
-def _atomic_write_json(file_path: Path, data: Any) -> None:
-    """Atomically write JSON data using a temporary file and atomic replace."""
-    tmp_path = file_path.with_suffix(f"{file_path.suffix}.tmp")
-    try:
-        content = json.dumps(data, indent=2, default=str)
-        tmp_path.write_text(content, encoding="utf-8")
-        os.replace(tmp_path, file_path)
-    except Exception as exc:
-        if tmp_path.is_file():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        logger.warning(f"Failed to atomically write {file_path}: {exc}")
-        raise
+@dataclass
+class DocuMindAppState:
+    """Centralized local application state coordinating ingestion, extraction, validation, and review."""
 
+    settings: Settings = field(default_factory=get_settings)
+    ingestion_service: IngestionService = field(init=False)
+    extraction_service: ExtractionService = field(init=False)
+    field_extractor: StructuredInvoiceExtractor = field(init=False)
+    validation_service: ValidationService = field(init=False)
+    review_service: ReviewService = field(init=False)
 
-class AppState:
-    """Central state and coordination adapter for Streamlit application sessions."""
+    documents: dict[str, IngestionMetadata] = field(default_factory=dict)
+    raw_extractions: dict[str, ExtractionResult] = field(default_factory=dict)
+    structured_records: dict[str, InvoiceExtractionRecord] = field(default_factory=dict)
+    validation_results: dict[str, ValidationResult] = field(default_factory=dict)
 
-    def __init__(self, persistence_dir: Path | None = None) -> None:
-        self.settings = get_settings()
-        self.persistence_dir = persistence_dir or Path(self.settings.storage_dir) / "app_state"
-        self.persistence_dir.mkdir(parents=True, exist_ok=True)
-
-        self.audit_trail = AuditTrail()
-        self.validation_service = ValidationService()
-        self.review_service = ReviewService(
-            audit_trail=self.audit_trail,
-            validation_service=self.validation_service,
-        )
+    def __post_init__(self) -> None:
         self.ingestion_service = IngestionService(settings=self.settings)
         self.extraction_service = ExtractionService(settings=self.settings)
         self.field_extractor = StructuredInvoiceExtractor()
+        self.validation_service = ValidationService()
+        self.review_service = ReviewService(validation_service=self.validation_service)
 
-        # In-memory repositories
-        self.documents: dict[str, IngestionMetadata] = {}
-        self.extractions: dict[str, InvoiceExtractionRecord] = {}
-        self.validations: dict[str, ValidationResult] = {}
-        self.document_paths: dict[str, Path] = {}
+        self._state_dir = self.settings.storage_dir / "app_state"
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        self._state_file = self._state_dir / "records.json"
+        self._load_state()
 
-        self._lock = threading.Lock()
-        self.load_from_disk()
+    def _save_state(self) -> None:
+        """Persist current records to a local JSON file."""
+        payload = {
+            "documents": {k: v.model_dump(mode="json") for k, v in self.documents.items()},
+            "raw_extractions": {
+                k: v.model_dump(mode="json") for k, v in self.raw_extractions.items()
+            },
+            "structured_records": {
+                k: v.model_dump(mode="json") for k, v in self.structured_records.items()
+            },
+            "validation_results": {
+                k: v.model_dump(mode="json") for k, v in self.validation_results.items()
+            },
+            "reviews": {
+                k: v.model_dump(mode="json") for k, v in self.review_service._reviews.items()
+            },
+        }
+        self._state_file.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
-    def process_document_bytes(
-        self,
-        content: bytes,
-        filename: str,
-        actor: str = "reviewer",
-    ) -> tuple[bool, str, str | None]:
-        """Ingest, extract, validate, and register a review record for raw PDF bytes.
+    def _load_state(self) -> None:
+        """Load saved records from local JSON if present."""
+        if not self._state_file.is_file():
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            self.documents = {
+                k: IngestionMetadata.model_validate(v) for k, v in raw.get("documents", {}).items()
+            }
+            self.raw_extractions = {
+                k: ExtractionResult.model_validate(v)
+                for k, v in raw.get("raw_extractions", {}).items()
+            }
+            self.structured_records = {
+                k: InvoiceExtractionRecord.model_validate(v)
+                for k, v in raw.get("structured_records", {}).items()
+            }
+            self.validation_results = {
+                k: ValidationResult.model_validate(v)
+                for k, v in raw.get("validation_results", {}).items()
+            }
+            self.review_service._reviews = {
+                k: ReviewRecord.model_validate(v) for k, v in raw.get("reviews", {}).items()
+            }
+        except Exception as exc:
+            logger.warning("Failed to load saved state (%s). Starting fresh.", exc)
 
-        Returns:
-            Tuple of (success: bool, message: str, document_id: str | None)
-        """
-        ingest_res: IngestionResult = self.ingestion_service.ingest(
-            file_input=content,
-            original_filename=filename,
-        )
+    def process_uploaded_pdf(self, file_name: str, file_bytes: bytes) -> dict[str, Any]:
+        """Run Ingestion -> Extraction -> Structured Mapping -> Validation -> Review Record."""
+        ing_res: IngestionResult = self.ingestion_service.ingest(file_bytes, file_name)
+        if not ing_res.success or not ing_res.metadata:
+            return {
+                "success": False,
+                "file_name": file_name,
+                "error": ing_res.error_message or "File validation failed.",
+            }
 
-        if not ingest_res.success or not ingest_res.metadata:
-            return False, f"Ingestion rejected: {ingest_res.error_message}", None
-
-        meta = ingest_res.metadata
+        meta = ing_res.metadata
         doc_id = meta.document_id
+        self.documents[doc_id] = meta
 
-        # Check if already processed (by hash or document_id)
-        with self._lock:
-            for prior_id, prior_meta in self.documents.items():
-                if prior_meta.sha256_hash == meta.sha256_hash:
-                    return (
-                        True,
-                        f"Document '{prior_id}' (identical payload hash) already processed and registered.",
-                        prior_id,
-                    )
-            if doc_id in self.extractions:
-                return True, f"Document '{doc_id}' already processed and registered.", doc_id
+        # Duplicate check against existing documents
+        for existing_rec in self.structured_records.values():
+            if existing_rec.document_id != doc_id:
+                self.validation_service.duplicates.add_record(existing_rec)
 
-        # Run extraction
-        raw_extract = self.extraction_service.extract_from_bytes(
-            content=content,
+        raw_ext = self.extraction_service.extract_from_bytes(
+            file_bytes,
             document_id=doc_id,
             source_file_hash=meta.sha256_hash,
         )
+        self.raw_extractions[doc_id] = raw_ext
 
-        # Run structured field extraction
-        record = self.field_extractor.extract(raw_extract, file_name=filename)
+        struct_rec = self.field_extractor.extract(raw_ext, file_name=meta.original_filename)
+        self.structured_records[doc_id] = struct_rec
 
-        # Run Phase 5 validation
-        val_res = self.validation_service.validate_record(record, source_hash=meta.sha256_hash)
-        self.validation_service.duplicates.add_record(record, source_hash=meta.sha256_hash)
+        val_res = self.validation_service.validate_record(struct_rec, source_hash=meta.sha256_hash)
+        self.validation_results[doc_id] = val_res
 
-        # Create Phase 6 review record
-        with self._lock:
-            self.documents[doc_id] = meta
-            self.extractions[doc_id] = record
-            self.validations[doc_id] = val_res
-            if meta.storage_path:
-                self.document_paths[doc_id] = Path(self.settings.storage_dir) / meta.storage_path
-            else:
-                self.document_paths[doc_id] = Path("data/synthetic_documents") / filename
+        review = self.review_service.create_review(struct_rec, val_res)
+        self._save_state()
 
-            # Create review record if not already active
-            active_rev = self.review_service.get_active_review_for_document(doc_id)
-            if not active_rev:
-                self.review_service.create_review(
-                    record=record,
-                    validation_result=val_res,
-                    actor=actor,
-                )
+        return {
+            "success": True,
+            "document_id": doc_id,
+            "file_name": meta.original_filename,
+            "extraction": struct_rec,
+            "validation": val_res,
+            "review": review,
+        }
 
-        self.save_to_disk()
-        return True, f"Document '{doc_id}' successfully ingested and validated.", doc_id
+    def save_corrections(self, document_id: str, updates: dict[str, Any]) -> ReviewRecord:
+        """Apply user corrections, re-validate, and persist to local JSON."""
+        updated = self.review_service.apply_corrections(document_id, updates)
+        self._save_state()
+        return updated
 
-    def load_synthetic_corpus_sample(self, limit: int = 10, offset: int = 0) -> int:
-        """Load a batch of synthetic invoices from the corpus into the application."""
-        manifest_path = Path("data/manifest.json")
-        if not manifest_path.is_file():
-            return 0
+    def reset_corrections(self, document_id: str) -> ReviewRecord:
+        """Reset user corrections for a document and persist."""
+        updated = self.review_service.reset_corrections(document_id)
+        self._save_state()
+        return updated
 
-        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entries = manifest_data.get("documents", [])[offset : offset + limit]
+    def delete_document(self, document_id: str) -> bool:
+        """Delete a document and its review record from local state."""
+        removed = self.review_service.delete_review(document_id)
+        self.documents.pop(document_id, None)
+        self.raw_extractions.pop(document_id, None)
+        self.structured_records.pop(document_id, None)
+        self.validation_results.pop(document_id, None)
+        self._save_state()
+        return removed
 
-        loaded_count = 0
-        for entry in entries:
-            doc_id = entry["document_id"]
-            with self._lock:
-                if doc_id in self.extractions:
-                    continue
-
-            pdf_path = Path("data/synthetic_documents") / entry["file_name"]
-            if not pdf_path.is_file():
-                continue
-
-            content = pdf_path.read_bytes()
-            success, _, _ = self.process_document_bytes(
-                content=content,
-                filename=entry["file_name"],
-                actor="corpus_loader",
-            )
-            if success:
-                loaded_count += 1
-
-        return loaded_count
-
-    def save_to_disk(self) -> None:
-        """Persist reviews, audit events, extractions, validations and documents to disk."""
-        try:
-            with self._lock:
-                all_reviews = [
-                    r.model_dump(mode="json") for r in self.review_service.list_reviews()
-                ]
-                all_events = [e.model_dump(mode="json") for e in self.audit_trail.get_events()]
-                all_extractions = {
-                    k: v.model_dump(mode="json") for k, v in self.extractions.items()
-                }
-                all_validations = {
-                    k: v.model_dump(mode="json") for k, v in self.validations.items()
-                }
-                all_docs = {k: v.model_dump(mode="json") for k, v in self.documents.items()}
-                all_paths = {k: str(v) for k, v in self.document_paths.items()}
-
-            _atomic_write_json(self.persistence_dir / "reviews.json", all_reviews)
-            _atomic_write_json(self.persistence_dir / "audit.json", all_events)
-            _atomic_write_json(self.persistence_dir / "extractions.json", all_extractions)
-            _atomic_write_json(self.persistence_dir / "validations.json", all_validations)
-            _atomic_write_json(self.persistence_dir / "documents.json", all_docs)
-            _atomic_write_json(self.persistence_dir / "paths.json", all_paths)
-        except Exception as exc:
-            logger.warning(f"Error persisting app state to disk: {exc}")
-
-    def _safe_load_json_file(self, file_path: Path) -> Any | None:
-        """Load JSON from disk safely; preserve corrupted snapshots with a timestamp backup."""
-        if not file_path.is_file():
+    def get_pdf_bytes(self, document_id: str) -> bytes | None:
+        """Load stored PDF bytes for previewing."""
+        meta = self.documents.get(document_id)
+        if not meta:
             return None
-        try:
-            return json.loads(file_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-            corrupt_backup = file_path.with_name(
-                f"{file_path.stem}.corrupted_{int(time.time())}{file_path.suffix}"
-            )
-            try:
-                os.replace(file_path, corrupt_backup)
-                logger.error(
-                    f"Corrupted snapshot detected in {file_path}. Moved to {corrupt_backup}: {exc}"
-                )
-            except OSError as move_exc:
-                logger.error(f"Failed to move corrupted file {file_path}: {move_exc}")
-            return None
-
-    def load_from_disk(self) -> None:
-        """Load persisted reviews, audit events, extractions and documents from disk if available."""
-        # 1. Audit events
-        audit_data = self._safe_load_json_file(self.persistence_dir / "audit.json")
-        if isinstance(audit_data, list):
-            for e_dict in audit_data:
-                try:
-                    evt = AuditEvent.model_validate(e_dict)
-                    with self.audit_trail._lock:
-                        if not any(x.event_id == evt.event_id for x in self.audit_trail._events):
-                            self.audit_trail._events.append(evt)
-                except Exception as exc:
-                    logger.warning(f"Skipping malformed audit event: {exc}")
-
-        # 2. Review records
-        reviews_data = self._safe_load_json_file(self.persistence_dir / "reviews.json")
-        if isinstance(reviews_data, list):
-            for r_dict in reviews_data:
-                try:
-                    rev = ReviewRecord.model_validate(r_dict)
-                    with self.review_service._lock:
-                        self.review_service._reviews[rev.review_id] = rev
-                        self.review_service._document_reviews.setdefault(
-                            rev.document_id, []
-                        ).append(rev.review_id)
-                except Exception as exc:
-                    logger.warning(f"Skipping malformed review record: {exc}")
-
-        # 3. Documents metadata
-        docs_data = self._safe_load_json_file(self.persistence_dir / "documents.json")
-        if isinstance(docs_data, dict):
-            with self._lock:
-                for doc_id, m_dict in docs_data.items():
-                    try:
-                        self.documents[doc_id] = IngestionMetadata.model_validate(m_dict)
-                    except Exception as exc:
-                        logger.warning(f"Skipping malformed ingestion metadata for {doc_id}: {exc}")
-
-        # 4. Extractions
-        extractions_data = self._safe_load_json_file(self.persistence_dir / "extractions.json")
-        if isinstance(extractions_data, dict):
-            with self._lock:
-                for doc_id, ext_dict in extractions_data.items():
-                    try:
-                        self.extractions[doc_id] = InvoiceExtractionRecord.model_validate(ext_dict)
-                    except Exception as exc:
-                        logger.warning(f"Skipping malformed extraction record for {doc_id}: {exc}")
-
-        # 5. Validations
-        validations_data = self._safe_load_json_file(self.persistence_dir / "validations.json")
-        if isinstance(validations_data, dict):
-            with self._lock:
-                for doc_id, val_dict in validations_data.items():
-                    try:
-                        val_res = ValidationResult.model_validate(val_dict)
-                        self.validations[doc_id] = val_res
-                    except Exception as exc:
-                        logger.warning(f"Skipping malformed validation result for {doc_id}: {exc}")
-
-        # 6. Paths
-        paths_data = self._safe_load_json_file(self.persistence_dir / "paths.json")
-        if isinstance(paths_data, dict):
-            with self._lock:
-                for doc_id, p_str in paths_data.items():
-                    self.document_paths[doc_id] = Path(p_str)
+        pdf_path = Path(meta.storage_path)
+        if pdf_path.is_file():
+            return pdf_path.read_bytes()
+        return None
 
 
-def get_app_state() -> AppState:
-    """Retrieve thread-safe global application state instance."""
-    global _GLOBAL_APP_STATE
-    with _STATE_LOCK:
-        if _GLOBAL_APP_STATE is None:
-            _GLOBAL_APP_STATE = AppState()
-        return _GLOBAL_APP_STATE
+AppState = DocuMindAppState
+
+
+@st.cache_resource
+def get_app_state() -> DocuMindAppState:
+    """Return a cached singleton DocuMindAppState for the Streamlit session."""
+    return DocuMindAppState()
