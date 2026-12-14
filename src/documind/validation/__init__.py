@@ -1,7 +1,7 @@
 """Validation module for DocuMind.
 
-Provides comprehensive arithmetic consistency validation, business rules,
-duplicate screening, reference reconciliation, and structured discrepancy reporting.
+Provides arithmetic consistency validation, required-field and date checks,
+simple duplicate screening, and structured discrepancy reporting.
 """
 
 from documind.validation.arithmetic import ArithmeticValidator
@@ -12,19 +12,10 @@ from documind.validation.models import (
     DuplicateCheckResult,
     DuplicateMatchType,
     OverallValidationStatus,
-    PurchaseOrderReference,
-    ReferenceMatchResult,
-    ReferenceMatchStatus,
     RuleCategory,
     Severity,
     ValidationOutcome,
     ValidationResult,
-    VendorMasterRecord,
-)
-from documind.validation.reference_matching import (
-    ReferenceMatcher,
-    get_default_po_database,
-    get_default_vendor_master,
 )
 from documind.validation.service import ValidationService
 
@@ -36,16 +27,9 @@ __all__ = [
     "DuplicateDetector",
     "DuplicateMatchType",
     "OverallValidationStatus",
-    "PurchaseOrderReference",
-    "ReferenceMatchResult",
-    "ReferenceMatchStatus",
-    "ReferenceMatcher",
     "RuleCategory",
     "Severity",
     "ValidationOutcome",
     "ValidationResult",
     "ValidationService",
-    "VendorMasterRecord",
-    "get_default_po_database",
-    "get_default_vendor_master",
 ]
